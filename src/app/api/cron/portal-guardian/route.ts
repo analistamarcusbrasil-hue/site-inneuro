@@ -28,7 +28,7 @@ export async function GET(request: NextRequest) {
     method: "POST",
     headers: {
       "content-type": "application/json",
-      authorization: `Bearer ${guardianSecret}`,
+      apikey: guardianSecret,
     },
     body: JSON.stringify({ dryRun, batchSize: 100 }),
     cache: "no-store",

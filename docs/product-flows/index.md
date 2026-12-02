@@ -14,6 +14,9 @@ Este diretório é a fonte persistente dos contratos de fluxo. Toda mudança de 
 
 ## Regra de manutenção
 
+Revisão complementar: [Autenticação do Guardian](portal-guardian-auth.md),
+APPROVED WITH CONDITIONS para preparação local, sem ativação remota.
+
 - Atualizar o contrato afetado junto da implementação que alterar o fluxo.
 - Tratar a documentação como contrato; divergências com o código devem ser registradas e resolvidas.
 - Não usar histórico ou projeção como fonte de verdade do estado atual.

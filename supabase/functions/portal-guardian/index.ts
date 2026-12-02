@@ -1,4 +1,5 @@
-import { createClient, type SupabaseClient } from "@supabase/supabase-js";
+import type { SupabaseClient } from "@supabase/supabase-js";
+import { createSupabaseContext } from "@supabase/server";
 
 declare const Deno: {
   env: { get(name: string): string | undefined };
@@ -18,29 +19,6 @@ const jsonHeaders = {
   "Content-Type": "application/json; charset=utf-8",
   "Cache-Control": "private, no-store",
 };
-
-function hasServiceRoleClaim(request: Request) {
-  const authorization = request.headers.get("authorization") ?? "";
-  if (!authorization.startsWith("Bearer ")) return false;
-  const token = authorization.slice(7);
-  const parts = token.split(".");
-  if (parts.length !== 3 || !parts[1]) return false;
-  try {
-    const normalized = parts[1].replaceAll("-", "+").replaceAll("_", "/");
-    const padding = "=".repeat((4 - (normalized.length % 4)) % 4);
-    const claims = JSON.parse(atob(`${normalized}${padding}`)) as {
-      role?: unknown;
-      exp?: unknown;
-    };
-    return (
-      claims.role === "service_role" &&
-      typeof claims.exp === "number" &&
-      claims.exp * 1000 > Date.now()
-    );
-  } catch {
-    return false;
-  }
-}
 
 function safeCode(error: unknown) {
   if (typeof error === "object" && error && "code" in error) {
@@ -282,20 +260,23 @@ Deno.serve(async (request) => {
     });
   }
 
-  const url = Deno.env.get("SUPABASE_URL");
-  const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
-  if (!hasServiceRoleClaim(request)) {
-    return new Response(JSON.stringify({ error: "UNAUTHORIZED" }), {
-      status: 401,
-      headers: jsonHeaders,
-    });
-  }
-
-  if (!url || !serviceKey) {
-    return new Response(JSON.stringify({ error: "GUARDIAN_NOT_CONFIGURED" }), {
-      status: 503,
-      headers: jsonHeaders,
-    });
+  // Chaves sb_secret não são JWTs. Validar a identidade provisionada default
+  // antes de obter o cliente privilegiado ou iniciar qualquer job.
+  const { data: context, error: authError } = await createSupabaseContext(
+    request,
+    { auth: "secret" },
+  ).catch(() => ({ data: null, error: { status: 500 } }));
+  if (authError || !context) {
+    const unauthorized = authError?.status === 401;
+    return new Response(
+      JSON.stringify({
+        error: unauthorized ? "UNAUTHORIZED" : "GUARDIAN_NOT_CONFIGURED",
+      }),
+      {
+        status: unauthorized ? 401 : 503,
+        headers: jsonHeaders,
+      },
+    );
   }
 
   let body: { dryRun?: boolean; batchSize?: number } = {};
@@ -306,9 +287,7 @@ Deno.serve(async (request) => {
   }
   const dryRun = body.dryRun !== false;
   const batchSize = Math.max(1, Math.min(Number(body.batchSize) || 100, 500));
-  const supabase = createClient(url, serviceKey, {
-    auth: { persistSession: false, autoRefreshToken: false },
-  });
+  const supabase = context.supabaseAdmin;
 
   let runId: string | null = null;
   let scanned = 0;

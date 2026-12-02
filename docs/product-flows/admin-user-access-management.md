@@ -181,4 +181,19 @@ APPROVED WITH CONDITIONS
 
 ## IMPLEMENTATION HANDOFF
 
+### Compatibilidade do roteador — revisão de02/12/2026
+
+Gate0 complementar:APPROVED WITH CONDITIONS para adequar a navegação posterior à
+definição de senha à regra nova do Next16.4.6. Problema:location.assign interno
+passou a ser achado de lint. Ator:administrador com sessão válida de recuperação.
+Entrada/validações/permissões/Supabase Auth permanecem atuais. Fluxo permitido:
+ready→saving→updateUser confirmado→saved→/admin pelo roteador, com atualização dos
+dados do servidor. Falha ou senha inválida não navega; nenhum estado/fila/registro
+novo. Histórico continua com entrada de navegação; caches não concedem acesso,
+servidor continua validando sessão/permissão. Não há nova confirmação/auditoria,
+alteração de senha real ou efeito de Storage nesta preparação. UI, teclado/mobile,
+mensagens e número de cliques preservados. Handoff:trocar somente a navegação,
+sem desativar regra de lint, e repetir testes/tipos/lint/build e conferênciaHTTP.
+Homologação autenticada humana continua pendente de implantação autorizada.
+
 Reestruturar somente a tela existente. Reutilizar as primitivas administrativas e o drawer atual. Adicionar ações diretas com disponibilidade derivada do estado, confirmação acessível para ações críticas, atualização condicional e auditoria. Excluir logicamente perfis, mantendo histórico e bloqueio efetivo de acesso. A entrega é aceita quando o servidor repete todas as proteções, a lista funciona nos três tamanhos e os testes de fluxo, segurança e qualidade passam.

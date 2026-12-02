@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { FormEvent, useEffect, useMemo, useState } from "react";
 import type { EmailOtpType } from "@supabase/supabase-js";
 import { createSupabaseBrowserClient } from "@/lib/supabase/browser";
@@ -8,6 +9,7 @@ import { createSupabaseBrowserClient } from "@/lib/supabase/browser";
 type AccessState = "checking" | "ready" | "invalid" | "saving" | "saved";
 
 export function AdminPasswordSetup() {
+  const router = useRouter();
   const supabase = useMemo(() => createSupabaseBrowserClient(), []);
   const [accessState, setAccessState] = useState<AccessState>("checking");
   const [message, setMessage] = useState("");
@@ -96,7 +98,8 @@ export function AdminPasswordSetup() {
     }
 
     setAccessState("saved");
-    window.location.assign("/admin");
+    router.push("/admin");
+    router.refresh();
   }
 
   if (accessState === "checking") {
