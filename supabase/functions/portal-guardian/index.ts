@@ -32,36 +32,57 @@ function safeCode(error: unknown) {
 
 type GuardianClient = SupabaseClient;
 
-async function listBucketFiles(
+export async function listBucketFiles(
   client: GuardianClient,
   bucket: string,
-  prefix = "",
-  depth = 0,
-  result: string[] = [],
+  deadline: number,
 ): Promise<string[]> {
-  if (depth > 8 || result.length >= 5_000) return result;
-  for (let offset = 0; result.length < 5_000; offset += 1_000) {
-    const listed = await client.storage.from(bucket).list(prefix, {
-      limit: 1_000,
-      offset,
-      sortBy: { column: "name", order: "asc" },
-    });
-    if (listed.error) throw listed.error;
-    const items = listed.data ?? [];
-    for (const item of items) {
-      const path = prefix ? `${prefix}/${item.name}` : item.name;
-      if (item.id) result.push(path);
-      else if (item.name !== ".emptyFolderPlaceholder") {
-        await listBucketFiles(client, bucket, path, depth + 1, result);
-      }
-      if (result.length >= 5_000) break;
+  const result: string[] = [];
+  const queue = [{ prefix: "", depth: 0, offset: 0 }];
+  while (queue.length) {
+    if (Date.now() >= deadline) {
+      throw { code: "guardian_storage_scan_timeout" };
     }
-    if (items.length < 1_000) break;
+    const batch = queue.splice(0, 8);
+    const pages = await Promise.all(
+      batch.map(async (page) => {
+        const listed = await client.storage.from(bucket).list(page.prefix, {
+          limit: 1_000,
+          offset: page.offset,
+          sortBy: { column: "name", order: "asc" },
+        });
+        if (listed.error) throw listed.error;
+        return { page, items: listed.data ?? [] };
+      }),
+    );
+    for (const { page, items } of pages) {
+      if (items.length === 1_000) {
+        queue.push({ ...page, offset: page.offset + 1_000 });
+      }
+      for (const item of items) {
+        const path = page.prefix ? `${page.prefix}/${item.name}` : item.name;
+        if (item.id) {
+          result.push(path);
+          if (result.length > 5_000) {
+            throw { code: "guardian_storage_scan_limit" };
+          }
+        } else if (item.name !== ".emptyFolderPlaceholder") {
+          if (page.depth >= 8) {
+            throw { code: "guardian_storage_scan_limit" };
+          }
+          queue.push({ prefix: path, depth: page.depth + 1, offset: 0 });
+        }
+      }
+    }
   }
   return result;
 }
 
-async function collectStorageHealth(client: GuardianClient, dryRun: boolean) {
+async function collectStorageHealth(
+  client: GuardianClient,
+  dryRun: boolean,
+  deadline: number,
+) {
   const [documents, resumes, media, settings, existing] = await Promise.all([
     client
       .from("appointment_request_documents")
@@ -124,7 +145,10 @@ async function collectStorageHealth(client: GuardianClient, dryRun: boolean) {
   ]);
   const stored = new Map<string, Set<string>>();
   for (const bucket of references.keys()) {
-    stored.set(bucket, new Set(await listBucketFiles(client, bucket)));
+    stored.set(
+      bucket,
+      new Set(await listBucketFiles(client, bucket, deadline)),
+    );
   }
   const previous = new Map(
     existingRows.map((item) => [
@@ -253,6 +277,7 @@ async function collectStorageHealth(client: GuardianClient, dryRun: boolean) {
 }
 
 Deno.serve(async (request) => {
+  const deadline = Date.now() + 35_000;
   if (request.method !== "POST") {
     return new Response(JSON.stringify({ error: "METHOD_NOT_ALLOWED" }), {
       status: 405,
@@ -264,7 +289,19 @@ Deno.serve(async (request) => {
   // antes de obter o cliente privilegiado ou iniciar qualquer job.
   const { data: context, error: authError } = await createSupabaseContext(
     request,
-    { auth: "secret" },
+    {
+      auth: "secret",
+      supabaseOptions: {
+        global: {
+          fetch: (input, init) => {
+            const signals = [AbortSignal.timeout(8_000)];
+            if (init?.signal) signals.push(init.signal);
+            if (input instanceof Request) signals.push(input.signal);
+            return fetch(input, { ...init, signal: AbortSignal.any(signals) });
+          },
+        },
+      },
+    },
   ).catch(() => ({ data: null, error: { status: 500 } }));
   if (authError || !context) {
     const unauthorized = authError?.status === 401;
@@ -360,7 +397,11 @@ Deno.serve(async (request) => {
       }
     }
 
-    const storageHealth = await collectStorageHealth(supabase, dryRun);
+    const storageHealth = await collectStorageHealth(
+      supabase,
+      dryRun,
+      deadline,
+    );
     scanned += storageHealth.inspectedFiles;
 
     const status = failed > 0 ? "PARTIAL" : "SUCCESS";

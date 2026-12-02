@@ -26,6 +26,10 @@ const savedDeno = runtime.Deno;
 let handler: Handler;
 let calls: Array<{ method: string; path: string; body: unknown }> = [];
 let failLifecycle = false;
+let listingMode:
+  "empty" | "realistic" | "paging" | "error" | "depth" | "limit" = "empty";
+let activeListings = 0;
+let peakListings = 0;
 runtime.Deno = {
   env: { get: (name) => process.env[name] },
   serve: (value) => {
@@ -45,7 +49,49 @@ globalThis.fetch = async (input, init) => {
   calls.push({ method: request.method, path: url.pathname, body });
   let payload: unknown = [];
   let status = 200;
-  if (url.pathname.endsWith("/portal_guardian_begin_job")) payload = fixtureRun;
+  if (url.pathname.includes("/storage/v1/object/list/")) {
+    const query = body as { prefix?: string; offset?: number };
+    const prefix = query.prefix ?? "";
+    const offset = query.offset ?? 0;
+    const bucket = url.pathname.split("/").at(-1);
+    activeListings++;
+    peakListings = Math.max(peakListings, activeListings);
+    await new Promise((resolve) => setTimeout(resolve, 1));
+    activeListings--;
+    const folders = (count: number) =>
+      Array.from({ length: count }, (_, i) => ({
+        id: null,
+        name: String(i).padStart(4, "0"),
+      }));
+    const files = (count: number, start = 0) =>
+      Array.from({ length: count }, (_, i) => ({
+        id: "fixture-" + (i + start),
+        name: "file-" + (i + start),
+      }));
+    if (listingMode === "error") {
+      status = 503;
+      payload = { message: "fixture_list_unavailable" };
+    } else if (listingMode === "depth" && bucket === "scheduling-documents") {
+      payload = [{ id: null, name: "deeper" }];
+    } else if (
+      (listingMode === "paging" || listingMode === "limit") &&
+      bucket === "scheduling-documents"
+    ) {
+      const total = listingMode === "paging" ? 1001 : 5001;
+      payload = files(Math.max(0, Math.min(1000, total - offset)), offset);
+    } else if (listingMode === "realistic") {
+      if (bucket === "candidate-resumes")
+        payload = prefix ? files(1) : folders(478);
+      if (bucket === "site-media")
+        payload = prefix ? files(12) : [{ id: null, name: "images" }];
+      if (bucket === "scheduling-documents") {
+        if (!prefix) payload = [{ id: null, name: "uploads" }];
+        else if (prefix === "uploads") payload = folders(347);
+        else payload = files(Number(prefix.split("/").at(-1)) < 170 ? 3 : 2);
+      }
+    }
+  } else if (url.pathname.endsWith("/portal_guardian_begin_job"))
+    payload = fixtureRun;
   else if (url.pathname.endsWith("/portal_guardian_run_scheduling")) {
     if (failLifecycle) {
       status = 503;
@@ -60,11 +106,15 @@ globalThis.fetch = async (input, init) => {
     headers: { "content-type": "application/json" },
   });
 };
-await import("../supabase/functions/portal-guardian/index");
+const guardianModule =
+  await import("../supabase/functions/portal-guardian/index");
 
 beforeEach(() => {
   calls = [];
   failLifecycle = false;
+  listingMode = "empty";
+  activeListings = 0;
+  peakListings = 0;
   for (const name of names) delete process.env[name];
   process.env.SUPABASE_URL = fixtureUrl;
   process.env.SUPABASE_SECRET_KEYS = JSON.stringify({
@@ -186,4 +236,84 @@ test("falha após autenticação preserva resposta sanitizada e não exclui", as
     calls.some((c) => c.path.endsWith("/portal_guardian_finish_job")),
     true,
   );
+});
+test("inventário de1354 objetos usa no máximo8 listagens e preserva simulação", async () => {
+  listingMode = "realistic";
+  const response = await handler(request({ apikey: secret }));
+  assert.equal(response.status, 200);
+  const result = await response.json();
+  assert.equal(result.dryRun, true);
+  assert.equal(result.storageHealth.inspectedFiles, 1354);
+  assert.equal(peakListings, 8);
+  assert.equal(
+    calls.filter((c) => c.path.includes("/storage/v1/object/list/")).length,
+    830,
+  );
+  assert.equal(
+    calls.some((c) => c.method === "DELETE"),
+    false,
+  );
+  assert.equal(
+    calls.some(
+      (c) =>
+        /appointment_request_documents|portal_guardian_findings/.test(c.path) &&
+        c.method !== "GET",
+    ),
+    false,
+  );
+});
+test("scanner pagina acima de1000 sem truncar inventário", async () => {
+  listingMode = "paging";
+  const response = await handler(request({ apikey: secret }));
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).storageHealth.inspectedFiles, 1001);
+  const pages = calls.filter((c) =>
+    c.path.endsWith("/object/list/scheduling-documents"),
+  );
+  assert.deepEqual(
+    pages.map((c) => (c.body as { offset: number }).offset),
+    [0, 1000],
+  );
+});
+test("falha de listagem finaliza job como falha e não exclui arquivos", async () => {
+  listingMode = "error";
+  const response = await handler(request({ apikey: secret }));
+  assert.equal(response.status, 500);
+  const finished = calls.find((c) =>
+    c.path.endsWith("/portal_guardian_finish_job"),
+  );
+  assert.equal((finished?.body as { p_status: string }).p_status, "FAILED");
+  assert.equal(
+    calls.some((c) => c.method === "DELETE"),
+    false,
+  );
+});
+for (const mode of ["depth", "limit"] as const) {
+  test("scanner falha fechado no limite de " + mode, async () => {
+    listingMode = mode;
+    const response = await handler(request({ apikey: secret }));
+    assert.equal(response.status, 500);
+    const finished = calls.find((c) =>
+      c.path.endsWith("/portal_guardian_finish_job"),
+    );
+    assert.equal(
+      (finished?.body as { p_error_code: string }).p_error_code,
+      "guardian_storage_scan_limit",
+    );
+    assert.equal(
+      calls.some((c) => c.method === "DELETE"),
+      false,
+    );
+  });
+}
+test("deadline vencido interrompe a varredura antes de I/O", async () => {
+  await assert.rejects(
+    guardianModule.listBucketFiles(
+      {} as Parameters<typeof guardianModule.listBucketFiles>[0],
+      "candidate-resumes",
+      Date.now() - 1,
+    ),
+    { code: "guardian_storage_scan_timeout" },
+  );
+  assert.equal(calls.length, 0);
 });
